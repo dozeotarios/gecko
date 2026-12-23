@@ -487,6 +487,17 @@ final class RemoteAPIServer {
         }
     }
 
+    func stop() {
+        queue.async {
+            self.listener?.stateUpdateHandler = nil
+            self.listener?.cancel()
+            self.listener = nil
+            self.cancellables.removeAll()
+            self.started = false
+            globallogger.log("[remote] api stopped")
+        }
+    }
+
     // MARK: connection handling
 
     private func serve(_ conn: NWConnection) {

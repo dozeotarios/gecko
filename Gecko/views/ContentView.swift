@@ -60,7 +60,7 @@ private struct ProfileAppListRow: View {
 // apps and gecko itself are excluded by the discovery helper) and adds any of
 // them to the target list with a derived keyword set. The exact keychain and
 // app-group scope is parsed from the app's entitlements when an action runs.
-private struct InstalledAppsSheet: View {
+struct InstalledAppsSheet: View {
     let knownTargets: [ProfileTargetDef]
     let onPrivilegedScan: (@escaping ([(bundleID: String, name: String)]) -> Void) -> Void
     let onAdd: (ProfileTargetDef) -> Void
@@ -308,7 +308,22 @@ struct ContentView: View {
         actionDialogs
             .onAppear {
                 refreshHasOffsets()
-                RemoteAPIServer.shared.start()
+                if UserDefaults.standard.bool(forKey: "gecko.http_apis_enabled") {
+                    RemoteAPIServer.shared.start()
+                }
+                mgr.toolsTabMounted = true
+                if let pending = mgr.pendingRemoteNuke {
+                    mgr.pendingRemoteNuke = nil
+                    nukeApp(named: pending.app, includeAppAttest: pending.attest)
+                }
+                if mgr.pendingRemoteProcCtl {
+                    mgr.pendingRemoteProcCtl = false
+                    runProcTraversalControl()
+                }
+                if mgr.pendingRemoteHostProbe {
+                    mgr.pendingRemoteHostProbe = false
+                    runHostVisibilityProbe()
+                }
             }
             // R28 remote triggers — ContentView is the always-alive root, so
             // these receivers exist from launch (unlike CameraToolsView's
@@ -331,10 +346,7 @@ struct ContentView: View {
     // could never appear at launch. Reality check: offsets are present when
     // the kernelcache file exists OR XPF saved gecko.kernprocoff.
     private func refreshHasOffsets() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-        let hasFile = docs.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("kernelcache").path) } ?? false
-        let hasSavedOffset = UserDefaults.standard.object(forKey: "gecko.kernprocoff") != nil
-        hasoffsets = hasFile || hasSavedOffset
+        hasoffsets = GeckoManager.hasKernelcacheOffsets()
     }
 
     private var appNavigation: some View {
@@ -350,10 +362,10 @@ struct ContentView: View {
 
                 Section {
                     NavigationLink("IP Intel, DNS Leak & Proxy") {
-                        GeckoNetworkToolsView()
+                        GeckoNetworkToolsView(embedInNavigationStack: false)
                     }
                     NavigationLink("GPS Spoofing") {
-                        GeckoLocationToolsView()
+                        GeckoLocationToolsView(embedInNavigationStack: false)
                     }
                 } header: {
                     Text("Gecko")

@@ -48,6 +48,8 @@
 	<true/>
 	<key>com.apple.developer.kernel.increased-memory-limit</key>
 	<true/>
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
 	<key>com.apple.locationd.simulation</key>
 	<true/>
 	<key>keychain-access-groups</key>

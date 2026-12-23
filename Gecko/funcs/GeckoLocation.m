@@ -14,7 +14,7 @@
 #include <stdio.h>
 
 // Private CoreLocation class used by Apple's developer location simulation.
-// These decgeckotions mirror the ABI used by udevsharold/locsim.
+// These declarations mirror the ABI used by udevsharold/locsim.
 @interface CLSimulationManager : NSObject
 @property (nonatomic, assign) uint8_t locationDeliveryBehavior;
 @property (nonatomic, assign) uint8_t locationRepeatBehavior;

@@ -19,6 +19,14 @@ struct GeckoIPInfo: Equatable {
     var ipqsRecentAbuse: Bool? = nil
 }
 
+struct GeckoRotationResult: Equatable {
+    var ok: Bool
+    var previousIP: String?
+    var newIP: String?
+    var changed: Bool
+    var status: String
+}
+
 struct GeckoDNSResolver: Identifiable, Equatable {
     var id: String { ip }
     var ip: String
@@ -62,7 +70,16 @@ enum GeckoNetworkError: LocalizedError {
 final class GeckoNetworkModel: ObservableObject {
     @Published var publicIP: String = "—"
     @Published var ipInfo: GeckoIPInfo?
-    @Published var expectedCountry: String = ""
+    @Published var expectedCountry: String = UserDefaults.standard.string(forKey: "gecko.expected.country") ?? "" {
+        didSet {
+            let trimmed = expectedCountry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if trimmed.isEmpty {
+                UserDefaults.standard.removeObject(forKey: "gecko.expected.country")
+            } else {
+                UserDefaults.standard.set(trimmed, forKey: "gecko.expected.country")
+            }
+        }
+    }
     @Published var ipqsKey: String = UserDefaults.standard.string(forKey: "gecko.ipqs.key") ?? ""
     @Published var dnsReport: GeckoDNSLeakReport?
     @Published var rotateURL: String = UserDefaults.standard.string(forKey: "gecko.rotate.url") ?? ""
@@ -84,11 +101,17 @@ final class GeckoNetworkModel: ObservableObject {
         return URLSession(configuration: config)
     }()
 
+    // Geo-capable providers run first so country, city, lat/lon, ISP and ASN populate.
+    private static let geoProviders: [URL] = [
+        URL(string: "https://ipwho.is/")!,
+        URL(string: "https://ipapi.co/json/")!
+    ]
+
+    // Lightweight plain-IP echoes for fast egress checks or geo-provider fallback.
     private static let publicIPEchoes: [URL] = [
         URL(string: "https://api.ipify.org?format=json")!,
         URL(string: "https://ipv4.icanhazip.com")!,
-        URL(string: "https://checkip.amazonaws.com")!,
-        URL(string: "https://ipwho.is/")!
+        URL(string: "https://checkip.amazonaws.com")!
     ]
 
     private func fetch(_ url: URL) async throws -> Data {
@@ -99,6 +122,43 @@ final class GeckoNetworkModel: ObservableObject {
         return data
     }
 
+    private func parseGeoPayload(_ data: Data) -> GeckoIPInfo? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let success = object["success"] as? Bool, !success { return nil }
+        if let isError = object["error"] as? Bool, isError { return nil }
+        guard let ip = object["ip"] as? String, !ip.isEmpty else { return nil }
+
+        var info = GeckoIPInfo(ip: ip)
+        info.country = (object["country"] as? String) ?? (object["country_name"] as? String)
+        info.countryCode = object["country_code"] as? String
+        info.city = object["city"] as? String
+        info.region = object["region"] as? String
+        info.latitude = (object["latitude"] as? NSNumber)?.doubleValue
+        info.longitude = (object["longitude"] as? NSNumber)?.doubleValue
+        if let connection = object["connection"] as? [String: Any] {
+            info.isp = connection["isp"] as? String
+            info.asn = (connection["asn"] as? String) ?? (connection["asn"] as? NSNumber)?.stringValue
+        } else {
+            info.isp = object["org"] as? String
+            info.asn = (object["asn"] as? String) ?? (object["asn"] as? NSNumber)?.stringValue
+        }
+        return info
+    }
+
+    func coherenceVerdict(expected overrideCountry: String? = nil) -> String {
+        guard let code = ipInfo?.countryCode?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              !code.isEmpty else {
+            return "unknown"
+        }
+        let target = (overrideCountry ?? expectedCountry)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        guard !target.isEmpty else { return "unchecked" }
+        return code == target ? "coherent" : "mismatch"
+    }
+
     func refreshIPInfo() async {
         busy = true
         status = ""
@@ -107,32 +167,35 @@ final class GeckoNetworkModel: ObservableObject {
             var found: GeckoIPInfo?
             var lastError: Error?
 
-            for url in Self.publicIPEchoes {
+            for url in Self.geoProviders {
                 do {
                     let data = try await fetch(url)
-                    let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-                    if let ip = object?["ip"] as? String, !ip.isEmpty {
-                        var info = GeckoIPInfo(ip: ip)
-                        info.country = object?["country"] as? String
-                        info.countryCode = object?["country_code"] as? String
-                        info.city = object?["city"] as? String
-                        info.region = object?["region"] as? String
-                        info.latitude = (object?["latitude"] as? NSNumber)?.doubleValue
-                        info.longitude = (object?["longitude"] as? NSNumber)?.doubleValue
-                        if let connection = object?["connection"] as? [String: Any] {
-                            info.isp = connection["isp"] as? String
-                            info.asn = connection["asn"] as? String ?? (connection["asn"] as? NSNumber)?.stringValue
-                        }
+                    if let info = parseGeoPayload(data) {
                         found = info
-                        break
-                    }
-                    if let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !text.isEmpty, !text.contains("<") {
-                        found = GeckoIPInfo(ip: text)
                         break
                     }
                 } catch {
                     lastError = error
+                }
+            }
+
+            if found == nil {
+                for url in Self.publicIPEchoes {
+                    do {
+                        let data = try await fetch(url)
+                        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let ip = object["ip"] as? String, !ip.isEmpty {
+                            found = GeckoIPInfo(ip: ip)
+                            break
+                        }
+                        if let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !text.isEmpty, !text.contains("<") {
+                            found = GeckoIPInfo(ip: text)
+                            break
+                        }
+                    } catch {
+                        lastError = error
+                    }
                 }
             }
 
@@ -169,7 +232,7 @@ final class GeckoNetworkModel: ObservableObject {
             throw GeckoNetworkError.badResponse
         }
         let data = try await fetch(url)
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["success"] as? Bool == true else {
             throw GeckoNetworkError.badResponse
         }
@@ -177,8 +240,6 @@ final class GeckoNetworkModel: ObservableObject {
     }
 
     /// Public DNS-leak test using bash.ws (no vendor session required).
-    /// Mirrors dnsLeakTest(identityCountry:): send resolvable probes through the
-    /// system resolver, then read the authoritative server's observed resolvers.
     func runDNSLeakTest() async {
         busy = true
         status = ""
@@ -214,36 +275,50 @@ final class GeckoNetworkModel: ObservableObject {
         }
     }
 
-    /// Gecko's proxy rotation card: the user supplies a provider URL; the
-    /// app calls it and then verifies the resulting egress IP.
-    func rotateProxy() async {
+    /// Calls the configured proxy-rotation webhook, waits for settlement, and verifies egress change.
+    @discardableResult
+    func rotateProxy(waitSeconds: Double = 2.0) async -> GeckoRotationResult {
         let trimmed = rotateURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-            rotationStatus = trimmed.isEmpty ? "no rotate URL set" : "not a valid http(s) URL"
-            return
+            let msg = trimmed.isEmpty ? "no rotate URL set" : "not a valid http(s) URL"
+            rotationStatus = msg
+            return GeckoRotationResult(ok: false, previousIP: nil, newIP: nil, changed: false, status: msg)
         }
         UserDefaults.standard.set(trimmed, forKey: "gecko.rotate.url")
         busy = true
         rotationStatus = "rotating…"
         defer { busy = false }
+        let previousIP = try? await publicIPString()
         do {
             let (_, response) = try await session.data(from: url)
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(code) else {
-                rotationStatus = "rotation call failed: HTTP \(code)"
-                return
+                let msg = "rotation call failed: HTTP \(code)"
+                rotationStatus = msg
+                return GeckoRotationResult(ok: false, previousIP: previousIP, newIP: nil, changed: false, status: msg)
+            }
+            let delay = max(0.0, min(30.0, waitSeconds))
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
             let ip = try await publicIPString()
             publicIP = ip
-            rotationStatus = "rotated · egress \(ip)"
+            let changed = previousIP != nil && previousIP != ip
+            let msg = changed
+                ? "rotated · \(previousIP ?? "?") → \(ip)"
+                : "rotated · egress \(ip)"
+            rotationStatus = msg
+            return GeckoRotationResult(ok: true, previousIP: previousIP, newIP: ip, changed: changed, status: msg)
         } catch {
-            rotationStatus = "rotation failed: \(error.localizedDescription)"
+            let msg = "rotation failed: \(error.localizedDescription)"
+            rotationStatus = msg
+            return GeckoRotationResult(ok: false, previousIP: previousIP, newIP: nil, changed: false, status: msg)
         }
     }
 
     private func publicIPString() async throws -> String {
-        for url in Self.publicIPEchoes {
+        for url in Self.publicIPEchoes + Self.geoProviders {
             do {
                 let data = try await fetch(url)
                 if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

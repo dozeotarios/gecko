@@ -163,7 +163,7 @@ NSDictionary *gecko_entitlements_for_pid(pid_t pid) {
 
 NSArray<NSDictionary<NSString *, NSString *> *> *gecko_installed_user_apps(void) {
     // LSApplicationWorkspace has no usable public header; reach it through
-    // the runtime so the build needs no private decgeckotions.
+    // the runtime so the build needs no private declarations.
     Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
     if (!workspaceClass) return @[];
     id workspace = [workspaceClass performSelector:@selector(defaultWorkspace)];

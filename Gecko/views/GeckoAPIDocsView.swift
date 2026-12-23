@@ -1,27 +1,30 @@
 import SwiftUI
 
-/// In-app reference for the Gecko device HTTP API (port 8080).
+/// In-app reference for the optional Gecko HTTP APIs (ports 8080 and 8765).
 struct GeckoAPIDocsView: View {
     @ObservedObject private var server = GeckoLocalServer.shared
+    @AppStorage("gecko.api.require_auth") private var requireAuth: Bool = false
 
     private let endpoints: [(String, String)] = [
-        ("GET /ping", "Health check: { ok, version }"),
-        ("GET /status", "Engine, GPS and active-container state"),
-        ("POST /spoof", "Generate a fresh identity, reset selected apps and activate a new container"),
-        ("GET /containers", "List containers and the active container id"),
-        ("POST /containers/switch", "Switch to { id }"),
+        ("GET /ping", "Health check: { ok, version, keepalive }"),
+        ("GET /status", "Engine, VFS, offsets, quarantine, GPS and container state"),
+        ("POST /engine/arm", "Arm full stack (DS + SBX + VFS); optional { wait: true }"),
+        ("POST /engine/teardown", "Restore VFS metadata and disarm primitive"),
+        ("POST /respring", "Respring SpringBoard; optional { reload_launch_services }"),
+        ("GET /targets", "List built-in + custom targets and installed user apps"),
+        ("POST /targets", "Add custom target { bundle_id, name }"),
+        ("GET /profiles", "List saved per-app profiles"),
+        ("DELETE /profiles/<id>", "Delete a saved profile"),
+        ("POST /spoof", "Archive state, rotate selected/installed apps, create container"),
+        ("GET /containers", "List containers and active container id"),
+        ("POST /containers", "Create container { name, profiles }"),
+        ("POST /containers/switch", "Auto-arm, switch container { id }, and teardown"),
         ("POST /containers/rename", "Rename { id, name }"),
         ("DELETE /containers/<id>", "Delete one container"),
         ("DELETE /containers/all", "Delete every container"),
-        ("POST /gps/start", "Set { lat, lon }; body optional"),
-        ("POST /gps/stop", "Stop GPS simulation"),
-        ("GET /ipintel", "Public IP, geo, network and optional IPQS score"),
-        ("GET /ipintel/dns", "Run a DNS leak probe"),
-        ("GET /ipintel/keys", "Show masked IP-reputation keys"),
-        ("PUT /ipintel/keys", "Set abuseipdb, proxycheck and ipqs keys"),
-        ("POST /rotate/url", "Persist a rotate-provider URL"),
-        ("GET /rotate/url", "Read the rotate-provider URL"),
-        ("POST /rotate", "Rotate the egress IP now")
+        ("GET /ipintel", "Public IP, geo, ISP, ASN, coherence and optional IPQS score"),
+        ("GET /ipintel/dns", "Run bash.ws DNS leak probe"),
+        ("POST /rotate", "Rotate proxy with { wait_s } and verify IP change")
     ]
 
     var body: some View {
@@ -29,20 +32,27 @@ struct GeckoAPIDocsView: View {
             Section {
                 LabeledContent("Port", value: "\(server.port)")
                 LabeledContent("State", value: server.isRunning ? "Running" : "Stopped")
+                Toggle("Require X-Gecko-Token on :8080", isOn: $requireAuth)
                 if let error = server.lastError {
                     Text(error).font(.footnote).foregroundStyle(.orange)
                 }
-                Button("Start Device API") { server.start() }
-                    .disabled(server.isRunning)
+                HStack {
+                    Button("Start") { server.start() }
+                        .buttonStyle(.bordered)
+                        .disabled(server.isRunning)
+                    Button("Stop", role: .destructive) { server.stop() }
+                        .buttonStyle(.bordered)
+                        .disabled(!server.isRunning)
+                }
             } header: {
-                Text("Device API")
+                Text("Device API (:8080)")
             } footer: {
-                Text("Open http://<your-iPhone-IP>:\(server.port)/ping from another device on the same Wi-Fi, or http://localhost:\(server.port) on-device. Gecko has no licence gate.")
+                Text("Off by default. Only runs when enabled in System -> Background & Remote.")
             }
 
-            Section("LARA research API") {
+            Section("Research API (:8765)") {
                 LabeledContent("Port", value: "8765")
-                Text("Runs separately from the Device API. Requires the X-Gecko-Token header except for GET /health. See HTTP_ENDPOINT.md for the full route list.")
+                Text("Token-protected via X-Gecko-Token header (except GET /health). See HTTP_ENDPOINT.md for details.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -50,26 +60,13 @@ struct GeckoAPIDocsView: View {
             Section("Endpoints") {
                 ForEach(endpoints, id: \.0) { path, description in
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(path).font(.system(.footnote, design: .monospaced)).foregroundStyle(.green)
+                        Text(path).font(.system(.footnote, design: .monospaced)).foregroundStyle(GeckoTheme.accent)
                         Text(description).font(.caption).foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 2)
                 }
             }
-
-            Section {
-                Text("curl http://<iPhone-IP>:\(server.port)/status")
-                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                Text("curl -X POST http://<iPhone-IP>:\(server.port)/containers/switch -H 'Content-Type: application/json' -d '{\"id\":\"…\"}'")
-                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                Text("curl -X POST http://<iPhone-IP>:\(server.port)/gps/start -H 'Content-Type: application/json' -d '{\"lat\":41.3874,\"lon\":2.1686}'")
-                    .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-            } header: {
-                Text("Examples")
-            } footer: {
-                Text("Kameleon's paid build exposed this local API only after licence activation. Gecko's is open; destructive calls such as /spoof still require the kernel engine and VFS to be ready.")
-            }
         }
-        .navigationTitle("Device API")
+        .navigationTitle("HTTP APIs")
     }
 }

@@ -50,6 +50,11 @@ final class GeckoManager: ObservableObject {
     @Published var showRespringView: Bool = false
     @Published var respringError: String?
     @Published private(set) var respringPreparing: Bool = false
+    // Tracks whether ContentView (Tools tab) has mounted its remote notification receivers.
+    @Published var toolsTabMounted: Bool = false
+    var pendingRemoteNuke: (app: String, attest: Bool)?
+    var pendingRemoteProcCtl: Bool = false
+    var pendingRemoteHostProbe: Bool = false
 
     // Daemon cache invalidation touches global process state. Keep every caller
     // on one lane so two profile/nuke/respring operations cannot signal and
@@ -77,7 +82,7 @@ final class GeckoManager: ObservableObject {
     // Main-thread-only queue. Several UI actions can request the primitive at
     // once; they must share one exploit/sandbox/VFS preparation instead of
     // dropping callbacks while one of those stages is already running.
-    private var actionPreparationCallbacks: [(Bool, String?) -> Void] = []
+    private var actionPreparationCallbacks: [(acquireLease: Bool, callback: (Bool, String?) -> Void)] = []
     private var actionTeardownRunning = false
     private var actionTeardownCallbacks: [(Bool, String?) -> Void] = []
     
@@ -183,11 +188,41 @@ final class GeckoManager: ObservableObject {
         dsready && sbxready && vfsready
     }
 
+    static func hasKernelcacheOffsets() -> Bool {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        let hasFile = docs.map {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("kernelcache").path)
+        } ?? false
+        let hasSavedOffset = UserDefaults.standard.object(forKey: "gecko.kernprocoff") != nil
+        return hasFile || hasSavedOffset
+    }
+
+    func prepareForAppActionAsync(acquireLease: Bool = true) async -> (Bool, String?) {
+        await withCheckedContinuation { continuation in
+            prepareForAppAction(acquireLease: acquireLease) { success, error in
+                continuation.resume(returning: (success, error))
+            }
+        }
+    }
+
+    func releaseAppActionLease() {
+        let release = { self.appActionLeaseActive = false }
+        if Thread.isMainThread { release() } else { DispatchQueue.main.async(execute: release) }
+    }
+
+    func teardownAppActionAsync() async -> (Bool, String?) {
+        await withCheckedContinuation { continuation in
+            teardownAppAction { success, error in
+                continuation.resume(returning: (success, error))
+            }
+        }
+    }
+
     // Prepare every primitive used by Nuke and profile save/restore. Completion
     // is always delivered on the main thread. Only one action may own the
     // environment; a concurrent request is rejected before it can acquire or
     // tear down another action's primitive.
-    func prepareForAppAction(completion: @escaping (Bool, String?) -> Void) {
+    func prepareForAppAction(acquireLease: Bool = true, completion: @escaping (Bool, String?) -> Void) {
         let enqueue = {
             guard !self.appActionLeaseActive else {
                 completion(false, "Another privileged app action is still active.")
@@ -200,7 +235,7 @@ final class GeckoManager: ObservableObject {
                 UserDefaults.standard.set(method.hybrid.rawValue, forKey: "selectedmethod")
             }
             if self.appActionEnvironmentReady {
-                self.appActionLeaseActive = true
+                if acquireLease { self.appActionLeaseActive = true }
                 completion(true, nil)
                 return
             }
@@ -208,7 +243,7 @@ final class GeckoManager: ObservableObject {
                 completion(false, "Another privileged app action is being prepared.")
                 return
             }
-            self.actionPreparationCallbacks.append(completion)
+            self.actionPreparationCallbacks.append((acquireLease: acquireLease, callback: completion))
 
             self.actionPreparationRunning = true
             self.actionPreparationStage = "Preparing hybrid access..."
@@ -327,13 +362,13 @@ final class GeckoManager: ObservableObject {
         actionPreparationRunning = false
         actionPreparationStage = ""
         if success, let first = callbacks.first {
-            appActionLeaseActive = true
-            first(true, nil)
-            for callback in callbacks.dropFirst() {
-                callback(false, "Another privileged app action acquired the prepared environment.")
+            if first.acquireLease { appActionLeaseActive = true }
+            first.callback(true, nil)
+            for item in callbacks.dropFirst() {
+                item.callback(false, "Another privileged app action acquired the prepared environment.")
             }
         } else {
-            for callback in callbacks { callback(false, error) }
+            for item in callbacks { item.callback(false, error) }
         }
     }
 

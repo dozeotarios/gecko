@@ -19,7 +19,7 @@ struct SettingsView: View {
     @State private var showkcachetips: Bool = false
     @State private var statusmsg: String?
     @AppStorage("loggernobullshit") private var loggernobullshit: Bool = true
-    @AppStorage("keepalive") private var iskeepalive: Bool = true
+    @AppStorage("keepalive") private var iskeepalive: Bool = false
     @AppStorage("showfmintabs") private var showfmintabs: Bool = true
     @AppStorage("selectedmethod") private var selectedmethod: method = .hybrid
     @AppStorage("rcdockunlimited") private var rcdockunlimited: Bool = false

@@ -5229,9 +5229,22 @@ final class ProfileEngine {
         return (v1, v2)
     }
 
+    // Write-once safety snapshot of the untouched MobileGestalt plist in Documents
+    // (accessible via Files / Finder file sharing because UIFileSharingEnabled=YES).
+    private func ensureOriginalGestaltBackup() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let backupURL = docs.appendingPathComponent("MobileGestalt_ORIGINAL_BACKUP.plist")
+        guard !FileManager.default.fileExists(atPath: backupURL.path) else { return }
+        if let raw = try? Data(contentsOf: URL(fileURLWithPath: mgPath)), !raw.isEmpty {
+            try? raw.write(to: backupURL, options: .atomic)
+            log("gestalt: saved write-once original backup to Documents/MobileGestalt_ORIGINAL_BACKUP.plist (\(raw.count) bytes)")
+        }
+    }
+
     // Disk mutation only. Runtime-cache invalidation is owned by the caller so
     // profile flows can batch it with lsd instead of injecting launchd twice.
     private func writeGestalt(_ u1: String, _ u2: String) -> Bool {
+        ensureOriginalGestaltBackup()
         do {
             guard let mg = mutablePropertyListDictionary(at: mgPath) else { return false }
             guard let cacheExtra = mg["CacheExtra"] as? NSMutableDictionary else { return false }
@@ -5239,6 +5252,10 @@ final class ProfileEngine {
             cacheExtra["qwXfFvH5jPXPxrny0XuGtQ"] = u2
             cacheExtra["xojWvSTQWT7Icy+xfVzjAQ"] = u2
             let data = try PropertyListSerialization.data(fromPropertyList: mg, format: .binary, options: 0)
+            guard !data.isEmpty else {
+                log("gestalt: refusing to write empty plist")
+                return false
+            }
             let result = mgr.gecko_overwritefile(target: mgPath, data: data)
             if !result.ok {
                 log("gestalt: overwrite failed: \(result.message)")
