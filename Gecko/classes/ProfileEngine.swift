@@ -5252,8 +5252,11 @@ final class ProfileEngine {
             cacheExtra["qwXfFvH5jPXPxrny0XuGtQ"] = u2
             cacheExtra["xojWvSTQWT7Icy+xfVzjAQ"] = u2
             let data = try PropertyListSerialization.data(fromPropertyList: mg, format: .binary, options: 0)
-            guard !data.isEmpty else {
-                log("gestalt: refusing to write empty plist")
+            // Round-trip validate serialized bytes before touching the live system plist.
+            guard !data.isEmpty,
+                  let verifiedObj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? NSDictionary,
+                  verifiedObj["CacheExtra"] is NSDictionary else {
+                log("gestalt: serialized plist failed pre-write sanity validation; refusing overwrite")
                 return false
             }
             let result = mgr.gecko_overwritefile(target: mgPath, data: data)

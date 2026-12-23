@@ -15,6 +15,7 @@ struct GeckoSystemView: View {
     @ObservedObject private var localServer = GeckoLocalServer.shared
     @AppStorage("gecko.http_apis_enabled") private var httpApisEnabled: Bool = false
     @AppStorage("keepalive") private var keepAliveEnabled: Bool = false
+    @AppStorage("gecko.unlock_risky_tools") private var unlockRiskyTools: Bool = false
 
     @State private var showSettings = false
     @State private var activeSheet: ToolSheet?
@@ -93,39 +94,44 @@ struct GeckoSystemView: View {
                     } label: {
                         Label("Engine Logs", systemImage: "terminal.fill")
                     }
-
-                    Button {
-                        activeSheet = .files
-                    } label: {
-                        Label("File Manager (Full Disk)", systemImage: "folder.fill")
-                    }
                 } header: {
-                    Text("// DIAGNOSTICS & FILES")
+                    Text("// DIAGNOSTICS")
                 }
 
                 Section {
-                    NavigationLink {
-                        VarCleanView()
-                    } label: {
-                        Label("Deep Clean (VarClean)", systemImage: "sparkles.rectangle.stack.fill")
-                    }
+                    Toggle("Unlock Risky System Tools", isOn: $unlockRiskyTools)
+                        .tint(GeckoTheme.warning)
 
-                    Button {
-                        activeSheet = .gestalt
-                    } label: {
-                        Label("MobileGestalt Editor (Risky)", systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(GeckoTheme.warning)
-                    }
+                    if unlockRiskyTools {
+                        Button {
+                            activeSheet = .files
+                        } label: {
+                            Label("File Manager (Full Disk)", systemImage: "folder.fill")
+                        }
 
-                    Button {
-                        activeSheet = .advanced
-                    } label: {
-                        Label("Advanced Tools (Keychain · TCC · APN · Tweaks)", systemImage: "wrench.and.screwdriver.fill")
+                        NavigationLink {
+                            VarCleanView()
+                        } label: {
+                            Label("Deep Clean (VarClean)", systemImage: "sparkles.rectangle.stack.fill")
+                        }
+
+                        Button {
+                            activeSheet = .gestalt
+                        } label: {
+                            Label("MobileGestalt Editor (Bootloop Risk)", systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(GeckoTheme.warning)
+                        }
+
+                        Button {
+                            activeSheet = .advanced
+                        } label: {
+                            Label("Advanced Tools (Keychain · TCC · APN · Tweaks)", systemImage: "wrench.and.screwdriver.fill")
+                        }
                     }
                 } header: {
-                    Text("// ADVANCED (USE WITH CARE)")
+                    Text("// iOS 18.1.1 SAFE LOCK")
                 } footer: {
-                    Text("Avoid experimental MobileGestalt UI/Stage Manager flags and custom system-file overwrites on iOS 18.1.1 — bad MobileGestalt edits can cause a bootloop. Profile identity rotations automatically save a write-once backup in Files -> On My iPhone -> Gecko -> MobileGestalt_ORIGINAL_BACKUP.plist.")
+                    Text("Keep this OFF to protect your iOS 18.1.1 version. Risky system tweaks (MobileGestalt UI flags, Font/Card overwrites, VarClean, File Manager deletes) stay locked out while Containers, Profiles, Network, and Location remain fully usable.")
                 }
 
                 Section {

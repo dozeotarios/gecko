@@ -1468,15 +1468,51 @@ final class GeckoManager: ObservableObject {
     }
     
     private func sbxoverwrite(path: String, data: Data) -> (ok: Bool, message: String) {
-        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard !data.isEmpty else {
+            return (false, "refused to write empty payload to \(path)")
+        }
+
+        // Preserve original file mode when updating an existing system plist/file.
+        var existingStat = stat()
+        let hasExisting = stat(path, &existingStat) == 0
+        let mode: mode_t = hasExisting ? (existingStat.st_mode & 0o777) : 0o644
+
+        // Prefer atomic temp-file + fsync + rename so a panic mid-write never
+        // leaves a truncated or 0-byte MobileGestalt / lsdidentifiers plist.
+        let tmpPath = "\(path).gecko.\(getpid()).\(arc4random()).tmp"
+        let tmpFD = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL, mode)
+        if tmpFD != -1 {
+            var total = 0
+            let wroteAll = data.withUnsafeBytes { ptr -> Bool in
+                guard let base = ptr.baseAddress else { return false }
+                while total < ptr.count {
+                    let n = write(tmpFD, base.advanced(by: total), ptr.count - total)
+                    if n <= 0 { return false }
+                    total += n
+                }
+                return true
+            }
+            let synced = wroteAll && (fsync(tmpFD) == 0)
+            close(tmpFD)
+            if synced {
+                if hasExisting { _ = chmod(tmpPath, mode) }
+                if rename(tmpPath, path) == 0 {
+                    return (true, "ok atomic (\(total) bytes)")
+                }
+            }
+            unlink(tmpPath)
+        }
+
+        // Fallback when parent directory denies sibling temp creation (e.g. file-only VFS access).
+        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode)
         if fd == -1 {
             return (false, "sbx open failed: errno=\(errno) \(String(cString: strerror(errno)))")
         }
         defer { close(fd) }
-        
+
         var total = 0
         let wroteAll = data.withUnsafeBytes { ptr -> Bool in
-            guard let base = ptr.baseAddress else { return ptr.count == 0 }
+            guard let base = ptr.baseAddress else { return false }
             while total < ptr.count {
                 let n = write(fd, base.advanced(by: total), ptr.count - total)
                 if n <= 0 { return false }
@@ -1484,11 +1520,11 @@ final class GeckoManager: ObservableObject {
             }
             return true
         }
-        
+
         if !wroteAll {
             return (false, "sbx write failed: errno=\(errno) \(String(cString: strerror(errno)))")
         }
-        
+        _ = fsync(fd)
         return (true, "ok (\(total) bytes)")
     }
     
