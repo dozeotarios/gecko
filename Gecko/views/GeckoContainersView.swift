@@ -1,4 +1,5 @@
 import SwiftUI
+import Foundation
 
 /// Top-level Containers, App Profiles, and Installed Apps manager (Nahual Tab 1).
 struct GeckoContainersView: View {

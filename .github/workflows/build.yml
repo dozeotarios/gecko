@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15
 
     steps:
       - name: checkout
@@ -32,6 +32,14 @@ jobs:
         run: |
           chmod +x scripts/build_ipa.sh
           ./scripts/build_ipa.sh
+
+      - name: upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
 
       - name: upload build artifact
         if: github.event_name == 'pull_request'

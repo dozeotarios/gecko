@@ -1,4 +1,5 @@
 import SwiftUI
+import Foundation
 
 /// Nahual-style System tab (Tab 4): device/offsets info, system actions,
 /// on-device tools, logs, and opt-in remote HTTP API controls.

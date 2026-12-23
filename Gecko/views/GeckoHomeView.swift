@@ -1,4 +1,6 @@
 import SwiftUI
+import Foundation
+import Darwin
 
 // MARK: - Gecko visual language
 
