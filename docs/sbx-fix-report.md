@@ -193,4 +193,6 @@ bool ext_path_matches(ext, const char *path, size_t pathlen) {
 
 ## Row 3 — Build & handoff
 
-(pending push + GitHub Actions run)
+- Pushed `c4ed2fc` to origin/main.
+- GitHub Actions run: https://github.com/dozeotarios/gecko/actions/runs/51564281995 — `build` job success, `release` job success.
+- Artifact `release-ipa` (Gecko.ipa; artifact id 17760045541) and nightly release `nightly_20261224102845-c4ed2fc` → https://github.com/dozeotarios/gecko/releases/tag/nightly_20261224102845-c4ed2fc (Gecko.ipa, 9,533,395 B).
