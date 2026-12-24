@@ -9,19 +9,19 @@ on:
       runner:
         description: "macOS runner label"
         required: false
-        default: "macos-26"
+        default: "macos-15-intel"
         type: choice
         options:
+          - macos-15-intel
           - macos-26
           - macos-15
-          - macos-15-intel
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
 
     steps:
       - name: checkout
@@ -36,7 +36,18 @@ jobs:
         run: xcodebuild -version
 
       - name: install ldid
-        run: brew install ldid
+        run: |
+          mkdir -p "$HOME/bin"
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "arm64" ]; then
+            ASSET="ldid_macosx_arm64"
+          else
+            ASSET="ldid_macosx_x86_64"
+          fi
+          curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/${ASSET}" -o "$HOME/bin/ldid"
+          chmod +x "$HOME/bin/ldid"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/ldid" 2>&1 | head -n 1 || true
 
       - name: build
         run: |
