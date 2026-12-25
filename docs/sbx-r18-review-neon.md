@@ -1,0 +1,23 @@
+# Row 26 — Verification Pass 3 of 3
+
+- **Q1 — Any BLOCKER / MAJOR / MINOR defects remaining? — No (0 findings)**
+  - Re-verified `sbx.m`, `sbx.h`, and `vfs.m` (sandbox grant/teardown paths) end-to-end against `sandbox_decomp.c`, `{container,baseline,platform}.sb`, and `xnu-11215.41.3`. No defect requires a code change:
+    - **Struct & MAC layout (`sbx.m:47-53,116-125,281-319`)**: `proc.p_proc_ro` at `+0x18` (`X:bsd/sys/proc_internal.h:270-277`), `proc_ro.p_ucred` at `+0x20` (`sizeof(struct proc_ro) >= 0x70`, `X:bsd/sys/proc_ro.h:44-95`), `ucred.cr_label` at `+0x78` (`X:bsd/sys/ucred.h:146-173`, `D:23626`), `label.l_perpolicy[MAC_MAX_SLOTS]` at `+0x08` with 3/4 iOS slots (`X:security/_label.h:75-89`, slot assignment `X:security/mac_base.c:690`). `MAC_LABEL_NULL_SLOT` (`~0l`) wraps `sbx + 0x10` to `0xf` and is rejected by `K(addr)` in `sbrd` (`sbx.m:140-145`).
+    - **Extension table, rewrite & lifecycle (`sbx.m:183-275,333-443`)**: `ext_set` (`0xb0`: 9 class buckets `+0x00..+0x47`, 9 storage-class buckets `+0x48..+0x8f`, handle counter `+0x90`, rwlock `+0x98`, `D:42355-42376`) and `struct extension` (`0x70`, `D:43241`) keep the 32-byte RMW at `ext + 0x38..+0x57` strictly in-bounds while preserving `+0x50..+0x57` (`has_id`, `storage_class`, `fsid`) and `+0x58..+0x6f` (`ino`, storage-class list links). `smalloc` validation checks `(magic & 0x7fffffff) == 0x73626f78` and `size == pathlen + 0x11` (`D:30721,30766-30777,30799-30804,43207`); teardown (`D:42390-42537,30806-30847`) and `update_file` (`D:45438-45469`) read only the `smalloc` header on `sfree`. Clearing `EXT_FLAG_EXACT` (`1 << 3`) with `path = "/\0"` (written before `pathlen = 1`) matches all absolute paths in `FUN_fffffff009fcfaf4` (`D:43773-43809`) and stays safe under concurrent evaluation (`D:43741-43809`).
+    - **Lane P & policy (`sbx.m:493-701`)**: `container.sb:708-764` + `_g14`/`_g15` (`container.sb:296-320`) admit `com.apple.app-sandbox.read-write` on `.../Documents`; `FUN_fffffff009faf05c` (`D:3240-3306`) resolves a missing `Documents` against its existing container parent, matching `container.sb:10251-10276` + `9411-9423` (no `mkdir`). `djb2 % 9` matches `D:43404-43415,43605-43616` (`""` -> `8`, `"com.apple.app-sandbox.read-write"` -> `0`, `"com.apple.sandbox.container"` -> `6`). Once rewritten, `container.sb:10` + `baseline.sb:2368-2375,2933-2940,4037-4046,4260-4268,4687-4695` grant read/write access and `container.sb:609-618,922-925` admit `vfs_sandbox_grant` on arbitrary paths.
+    - **`vfs.m` grants & teardown (`vfs.m:772-915,1073-1177,1252-1350,1459-1488`)**: Lock order (`g_perm_lock` -> `g_sandbox_issue_lock` -> `g_sandbox_grant_lock`) is consistent across all paths, duplicate/OOM paths release handles before returning, and `vfs_release_sandbox_grants` retries 3x and compacts failures in place so `vfs_deinit` refuses teardown until all handles are released.
+
+- **Q2 — Anything NEW, or previously noted and still open?**
+  - **Findings (BLOCKER / MAJOR / MINOR)**: `0` new, `0` previously open.
+  - **Previously noted in Rows 24–25 and still open (NIT / INFO, non-blocking)**:
+    - **NIT 1 (`sbx.m:509`)**: Comment says `"class extensions"` for flag `0x8` -> `ENOTSUP` (`D:23380-23381`); `uVar17 != 0` is `"non-file extensions"` (types `1..6`).
+    - **NIT 2 (`sbx.h:20-21`)**: Uses `pid_t` without `#include <sys/types.h>`.
+    - **NIT 3 (`sbx.m:351-352`)**: Direct pointer casts on `uint8_t w[KRW_LEN]` instead of `memcpy`.
+    - **INFO 1 (`sbx.m:558-559,506-508`)**: Unsequenced `errno, strerror(errno)` at `sbx.m:559` (benign on Darwin); PID-extension `0x10000` -> `0x30000` masked by `& 0xfffc3fff` (`D:23583,23460`).
+    - **INFO 2 (`sbx.m:704-901`)**: Unused legacy functions (`sbx_elevate`, `sbx_gettoken`, `sbx_copytoken`).
+  - **NEW remarks (NIT / INFO only, non-blocking)**:
+    - **NIT 4 (`sbx.m:208,288`)**: `key_bucket` has no explicit max-length bound (bounded in practice by printable-ASCII/`ds_isvalid` checks vs. `0x100` cap at `D:23322`), and `find_sandbox` reads `proc_ro + off` with raw `ds_kread64` instead of `sbrd` (safe since `sizeof(struct proc_ro) >= 0x70`, `X:bsd/sys/proc_ro.h:44-95`).
+    - **NIT 5 (`vfs.m:933-936,1084-1087`)**: For a root-level path `"/foo"`, `slash == parent` leaves `parent` as `"/foo"` rather than `"/"` (unlike `vfs_remove_item_at` at `vfs.m:1265`; harmless on iOS `/private/var/...` paths and post-`sbx_run`).
+    - **INFO 3 (`D:43440-43475,45097-45200`)**: `sandbox_extension_consume` deduplication (`in_set_count` at `ext + 0x34`) makes even a `vfs_sandbox_grant("/")` collision with the rewritten `com.apple.app-sandbox.read-write` extension safe (`1 -> 2` on consume, `2 -> 1` on `vfs_deinit`).
+
+VERDICT: PASS (0 findings)
