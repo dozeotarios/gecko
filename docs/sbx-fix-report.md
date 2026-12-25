@@ -196,3 +196,10 @@ bool ext_path_matches(ext, const char *path, size_t pathlen) {
 - Pushed `c4ed2fc` to origin/main.
 - GitHub Actions run: https://github.com/dozeotarios/gecko/actions/runs/51564281995 — `build` job success, `release` job success.
 - Artifact `release-ipa` (Gecko.ipa; artifact id 17760045541) and nightly release `nightly_20261224102845-c4ed2fc` → https://github.com/dozeotarios/gecko/releases/tag/nightly_20261224102845-c4ed2fc (Gecko.ipa, 9,533,395 B).
+
+## Row 4 — R7–R18 rounds, build & handoff (2026-12-25)
+
+- `pe/sbx.m` / `pe/vfs.m` / `pe/sbx.h` changed again: lane P (`sbx_issue_own_readwrite`: issue `com.apple.app-sandbox.read-write` on the container `<home>/Documents` path, consume it, no mkdir), `find_sandbox` l_perpolicy slot probe + ext_set scoring, `rewrite_file_ext`/`rewrite_table` (type-0 only, smalloc-checked 32-byte RMW), `key_bucket` djb2 % 9, sandbox_extension_consume/_release resolved via libSystem (`sbx_sandbox_sym`) instead of `libsandbox.dylib`.
+- 3 consecutive verification passes, both reviewers, 0 findings each: R16 (`docs/sbx-r16-review-glm.md`, `sbx-r16-review-neon.md`), R17 (`sbx-r17-review-glm.md`, `sbx-r17-review-neon.md`), R18 (`sbx-r18-review-glm.md`, `sbx-r18-review-neon.md`). Earlier rounds: `docs/sbx-r7..r15-*`, `docs/sbx-r10-synthesis.md`, `docs/sbx-round6-design-*.md`, `docs/sbx-round7-analysis.md`.
+- Pushed `3e3712c` to origin/main; GitHub Actions run https://github.com/dozeotarios/gecko/actions/runs/51836099953 build+release success.
+- Nightly release `nightly_20261225192921-3e3712c` → https://github.com/dozeotarios/gecko/releases/tag/nightly_20261225192921-3e3712c (Gecko.ipa, 9,535,599 B).
