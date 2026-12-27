@@ -252,10 +252,11 @@ final class ProfileEngine {
         "splashboardd", "pasted",
     ]
 
-    // TCC handling is now enabled through the tccd RemoteCall path: SQL
-    // executes in tccd's own process context (same dyld shared cache
-    // addresses), bypassing gecko's sandbox entirely. The legacy direct-access
-    // path remains as a fallback. Flip to true to disable all TCC handling.
+    // TCC handling is enabled through the tccd RemoteCall path: SQL executes
+    // in tccd's own process context (same dyld shared cache addresses), and
+    // snapshots come from the same RemoteCall file-read primitive, bypassing
+    // gecko's sandbox entirely. No direct live-database access remains in
+    // this file. Flip to true to disable all TCC handling.
     static let tccHandlingDisabled = false
 
     private func killChurnDaemons() {
@@ -2688,6 +2689,26 @@ final class ProfileEngine {
         return try? JSONSerialization.data(withJSONObject: normalized, options: [.sortedKeys])
     }
 
+    // TCC rows are restored under fresh rowids: the rowid of a captured row
+    // can be reused by another app's grant after capture and before restore.
+    // Exact verification therefore compares the archived values and table,
+    // never the rowid.
+    private func canonicalTCCRow(_ row: [String: Any]) -> Data? {
+        var normalized: [String: Any] = [:]
+        for (key, value) in row {
+            if key == "_rowid" || key == "rowid" {
+                continue
+            }
+            if key == "_table" {
+                normalized[key] = value
+            } else {
+                guard let encoded = normalizedArchivedSQLiteValue(value) else { return nil }
+                normalized[key] = encoded
+            }
+        }
+        return try? JSONSerialization.data(withJSONObject: normalized, options: [.sortedKeys])
+    }
+
     private func keychainRowsMatchExactly(
         expected: [[String: Any]],
         actual: [[String: Any]]
@@ -4368,37 +4389,166 @@ final class ProfileEngine {
 
     // MARK: TCC — capture / delete / restore
 
-    private let tccPath = "/private/var/mobile/Library/TCC/TCC.db"
+    // Every TCC read/write goes through the tccd RemoteCall primitives
+    // (rc_tcc_db_snapshot / rc_tcc_exec_sql): the platform sandbox profile
+    // denies stat/open/file-issue-extension on the live TCC database
+    // (storage-class map on ${FRONT_USER_HOME}/Library/TCC), so no direct
+    // access and no VFS grant is attempted on this path. Reads stage a temp
+    // copy of the snapshot image (TCC.db plus optional -wal; the -shm index
+    // is intentionally not staged — SQLite rebuilds it on open).
+    private enum TCCSnapshotResult {
+        case absent
+        case unavailable(String)
+        case copy(path: String)
+    }
+
+    private func tccSnapshotCopy() -> TCCSnapshotResult {
+        var snapshot = rc_tcc_db_snapshot()
+        defer { rc_tcc_db_snapshot_free(&snapshot) }
+        guard snapshot.status == Int32(RC_TCC_PROBE_OK) else {
+            return .unavailable("tccd RemoteCall status \(snapshot.status)")
+        }
+        guard snapshot.db_file_status != Int32(RC_TCC_FILE_FAILED) else {
+            return .unavailable("snapshot read failed errno=\(snapshot.db_errno)")
+        }
+        if snapshot.db_file_status == Int32(RC_TCC_FILE_ABSENT) {
+            return .absent
+        }
+        guard snapshot.db_file_status == Int32(RC_TCC_FILE_OK),
+              snapshot.db_bytes > 0,
+              snapshot.db_data != nil else {
+            return .unavailable("snapshot image unavailable (db_file_status=\(snapshot.db_file_status))")
+        }
+        if snapshot.wal_file_status == Int32(RC_TCC_FILE_FAILED) {
+            return .unavailable("snapshot TCC.db-wal read failed errno=\(snapshot.wal_errno)")
+        }
+        let dir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("gecko_tcc_snapshot_\(UUID().uuidString)")
+        do {
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        } catch {
+            return .unavailable("snapshot staging directory could not be created: \(error.localizedDescription)")
+        }
+        let dbPath = "\(dir)/TCC.db"
+        let dbData = Data(bytes: snapshot.db_data!, count: Int(snapshot.db_bytes))
+        guard fm.createFile(atPath: dbPath, contents: dbData) else {
+            tccRemoveSnapshotDir(dir)
+            return .unavailable("snapshot TCC.db could not be written")
+        }
+        if snapshot.wal_file_status == Int32(RC_TCC_FILE_OK),
+           snapshot.wal_bytes > 0,
+           snapshot.wal_data != nil {
+            let walData = Data(bytes: snapshot.wal_data!, count: Int(snapshot.wal_bytes))
+            guard fm.createFile(atPath: "\(dir)/TCC.db-wal", contents: walData) else {
+                tccRemoveSnapshotDir(dir)
+                return .unavailable("snapshot TCC.db-wal could not be written")
+            }
+        }
+        return .copy(path: dbPath)
+    }
+
+    private func tccRemoveSnapshotDir(_ dir: String) {
+        try? FileManager.default.removeItem(atPath: dir)
+    }
+
+    // Opens a staged snapshot copy read-write so SQLite can rebuild its
+    // wal-index, checkpoints the WAL into the image, and refuses corrupt
+    // copies. Returns an open handle the caller must close.
+    private func tccOpenSnapshot(_ path: String, label: String) -> OpaquePointer? {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, db != nil else {
+            if db != nil { sqlite3_close(db) }
+            log("tcc: \(label) snapshot could not be opened")
+            return nil
+        }
+        sqlite3_busy_timeout(db, 8000)
+        guard sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", nil, nil, nil) == SQLITE_OK,
+              sqliteQuickCheck(db, label: "tcc \(label) snapshot") else {
+            sqlite3_close(db)
+            log("tcc: \(label) snapshot unusable")
+            return nil
+        }
+        return db
+    }
+
+    // SQL literal for an archived SQLite value. Floats are forced to parse
+    // back as REAL ("1" would re-enter as INTEGER), Int64.min is spelled as
+    // an expression because the bare literal overflows to double, and text
+    // with embedded NULs is inserted via CAST(x'…' AS TEXT).
+    private func tccSQLLiteral(_ value: Any?) -> String? {
+        guard let encoded = normalizedArchivedSQLiteValue(value) else { return nil }
+        switch encoded[archivedSQLiteTypeKey] as? String {
+        case "null":
+            return "NULL"
+        case "integer":
+            guard let raw = encoded[archivedSQLiteValueKey] as? String,
+                  let number = Int64(raw) else { return nil }
+            return number == Int64.min ? "(-9223372036854775807-1)" : raw
+        case "float":
+            guard let raw = encoded[archivedSQLiteValueKey] as? String,
+                  let bits = UInt64(raw) else { return nil }
+            let number = Double(bitPattern: bits)
+            if number.isNaN { return "NULL" }
+            if number.isInfinite { return number > 0 ? "9e999" : "-9e999" }
+            var text = String(format: "%.17g", locale: Locale(identifier: "en_US_POSIX"), number)
+            if !text.contains("."), !text.lowercased().contains("e") {
+                text += ".0"
+            }
+            return text
+        case "text":
+            guard let raw = encoded[archivedSQLiteValueKey] as? String else { return nil }
+            if raw.utf8.contains(0) {
+                let hex = raw.utf8.map { String(format: "%02x", $0) }.joined()
+                return "CAST(x'\(hex)' AS TEXT)"
+            }
+            return "'\(raw.replacingOccurrences(of: "'", with: "''"))'"
+        case "blob":
+            guard let raw = encoded[archivedSQLiteValueKey] as? String,
+                  let data = Data(base64Encoded: raw) else { return nil }
+            let hex = data.map { String(format: "%02x", $0) }.joined()
+            return "x'\(hex)'"
+        default:
+            return nil
+        }
+    }
 
     private func tccCaptureRows(_ keywords: [String]) -> [[String: Any]] {
+        tccCaptureRowsAndTables(keywords).rows
+    }
+
+    private func tccCaptureRowsAndTables(_ keywords: [String]) -> (rows: [[String: Any]], tables: [String]) {
         lastTCCOperationSucceeded = false
-        var st = stat()
-        guard stat(tccPath, &st) == 0 else {
-            let code = errno
-            if code == ENOENT || code == ENOTDIR {
-                lastTCCOperationSucceeded = true
-                log("tcc: TCC.db is absent")
-            } else {
-                log("tcc: TCC.db lookup failed errno=\(code); not treated as absence")
-            }
-            return []
+        let keywords = keywords.filter { !$0.isEmpty }
+        switch tccSnapshotCopy() {
+        case .absent:
+            lastTCCOperationSucceeded = true
+            log("tcc: TCC.db is absent")
+            return ([], [])
+        case .unavailable(let reason):
+            log("tcc: snapshot failed (\(reason))")
+            return ([], [])
+        case .copy(let dbPath):
+            return tccCaptureRowsFromCopy(dbPath, keywords: keywords)
         }
-        guard vfs_make_accessible(tccPath, false) == 0 else { return [] }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(tccPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, db != nil else { return [] }
-        sqlite3_busy_timeout(db, 8000)
+    }
+
+    private func tccCaptureRowsFromCopy(_ dbPath: String, keywords: [String]) -> (rows: [[String: Any]], tables: [String]) {
+        let dir = (dbPath as NSString).deletingLastPathComponent
+        defer { tccRemoveSnapshotDir(dir) }
+        guard let db = tccOpenSnapshot(dbPath, label: "capture") else { return ([], []) }
         defer { sqlite3_close(db) }
-        guard sqliteQuickCheck(db, label: "tcc capture") else { return [] }
         guard sqlite3_exec(db, "BEGIN DEFERRED", nil, nil, nil) == SQLITE_OK else {
             log("tcc: capture snapshot transaction could not start")
-            return []
+            return ([], [])
         }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         var rows: [[String: Any]] = []
+        var tables: [String] = []
         var seen = Set<String>()
         var failed = false
         for table in ["access", "clientversions"] {
             guard sqliteTableExists(db, name: table) else { continue }
+            tables.append(table)
             for keyword in keywords {
                 let sql = "SELECT rowid, * FROM \"\(table)\" WHERE CAST(\"client\" AS TEXT) LIKE ? COLLATE NOCASE"
                 var stmt: OpaquePointer?
@@ -4442,7 +4592,7 @@ final class ProfileEngine {
         if !committed { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
         lastTCCOperationSucceeded = committed
         if !committed { log("tcc: capture snapshot transaction failed") }
-        return committed ? rows : []
+        return committed ? (rows, tables) : ([], [])
     }
 
     @discardableResult
@@ -4453,49 +4603,13 @@ final class ProfileEngine {
             return 0
         }
         lastTCCOperationSucceeded = true
+        let patterns = keywords.filter { !$0.isEmpty }
 
-        // Primary path: tccd RemoteCall for the destructive reset. The
-        // capture (read) path still goes through the existing snapshot or
-        // direct machinery; only the reset switches to the RemoteCall.
-        if resetAfterCapture && !keywords.isEmpty {
-            let patterns = keywords.filter { !$0.isEmpty }
-            if !patterns.isEmpty {
-                log("tcc: resetting via tccd RemoteCall (\(patterns.count) pattern(s))")
-                let clauses = patterns
-                    .map { $0.replacingOccurrences(of: "'", with: "''") }
-                    .map { "client LIKE '%\($0)%'" }
-                    .joined(separator: " OR ")
-                let sql = "DELETE FROM access WHERE \(clauses);"
-                let rc = rc_tcc_exec_sql(sql)
-                if rc == 0 {
-                    log("tcc: reset via tccd RemoteCall PASS")
-                    return keywords.count
-                }
-                if rc > 0 {
-                    log("tcc: tccd RemoteCall SQLite error rc=\(rc)")
-                    lastTCCOperationSucceeded = false
-                    return 0
-                }
-                log("tcc: tccd RemoteCall session failed rc=\(rc) — falling back to direct access")
-            }
-        }
-
-        // Legacy fallback: direct database access through vfs_make_accessible
-        var st = stat()
-        guard stat(tccPath, &st) == 0 else {
-            let code = errno
-            if code == ENOENT || code == ENOTDIR {
-                if let archive, !writeJSONArray([], to: "\(archive)/tcc.json") {
-                    lastTCCOperationSucceeded = false
-                }
-                log("tcc: TCC.db absent — nothing to do")
-            } else {
-                lastTCCOperationSucceeded = false
-                log("tcc: TCC.db lookup failed errno=\(code); destructive reset refused")
-            }
-            return 0
-        }
-        let rows = tccCaptureRows(keywords)
+        // Capture first: every read goes through a tccd RemoteCall snapshot
+        // copy — the sandbox denies direct stat/open on the live TCC
+        // database (platform profile storage-class map), so no direct
+        // access and no VFS grant is attempted anywhere on this path.
+        let (rows, tables) = tccCaptureRowsAndTables(patterns)
         guard lastTCCOperationSucceeded else {
             log("tcc: capture failed; destructive reset refused")
             return 0
@@ -4508,80 +4622,38 @@ final class ProfileEngine {
             log("tcc: captured \(rows.count) row(s), live database left intact")
             return rows.count
         }
-        guard vfs_make_accessible(tccPath, true) == 0 else {
-            lastTCCOperationSucceeded = false
+        // Destructive reset through the same tccd RemoteCall: one script,
+        // one transaction, executed inside tccd's own process context.
+        guard !patterns.isEmpty, !tables.isEmpty else {
+            log("tcc: nothing to reset (0 matching row(s))")
             return 0
         }
+        let clauses = patterns
+            .map { $0.replacingOccurrences(of: "'", with: "''") }
+            .map { "CAST(\"client\" AS TEXT) LIKE '%\($0)%' COLLATE NOCASE" }
+            .joined(separator: " OR ")
+        let statements = ["BEGIN IMMEDIATE"]
+            + tables.map { "DELETE FROM \"\($0)\" WHERE \(clauses)" }
+            + ["COMMIT"]
+        let rc = rc_tcc_exec_sql(statements.joined(separator: "; ") + ";")
+        guard rc == 0 else {
+            lastTCCOperationSucceeded = false
+            log("tcc: reset via tccd RemoteCall failed rc=\(rc)")
+            return 0
+        }
+        // Direct SIGKILL can be denied for uid-501; the protected-daemon
+        // batch owns exit proof. The post-write snapshot is authoritative.
         killDaemon("tccd")
         killDaemon("locationd")
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(tccPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, db != nil else {
-            lastTCCOperationSucceeded = false
-            return 0
-        }
-        sqlite3_busy_timeout(db, 8000)
-        defer { sqlite3_close(db) }
-        guard sqliteQuickCheck(db, label: "tcc reset") else {
-            lastTCCOperationSucceeded = false
-            return 0
-        }
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
-            lastTCCOperationSucceeded = false
-            return 0
-        }
-        var total: Int32 = 0
-        var failed = false
-        for table in ["access", "clientversions"] {
-            guard sqliteTableExists(db, name: table) else { continue }
-            for keyword in keywords {
-                let sql = "DELETE FROM \"\(table)\" WHERE CAST(\"client\" AS TEXT) LIKE ? COLLATE NOCASE"
-                var stmt: OpaquePointer?
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                    failed = true
-                    continue
-                }
-                if sqlite3_bind_text(stmt, 1, "%\(keyword)%", -1, transient) == SQLITE_OK,
-                   sqlite3_step(stmt) == SQLITE_DONE {
-                    total += sqlite3_changes(db)
-                } else { failed = true }
-                sqlite3_finalize(stmt)
-            }
-        }
-        if failed {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            lastTCCOperationSucceeded = false
-            return 0
-        }
-        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK,
-              sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", nil, nil, nil) == SQLITE_OK else {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            lastTCCOperationSucceeded = false
-            return 0
-        }
-        // verify
-        var residual: Int32 = 0
-        for table in ["access", "clientversions"] where sqliteTableExists(db, name: table) {
-            for keyword in keywords {
-                var stmt: OpaquePointer?
-                let sql = "SELECT COUNT(*) FROM \"\(table)\" WHERE CAST(\"client\" AS TEXT) LIKE ? COLLATE NOCASE"
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-                    lastTCCOperationSucceeded = false
-                    return 0
-                }
-                guard sqlite3_bind_text(stmt, 1, "%\(keyword)%", -1, transient) == SQLITE_OK,
-                      sqlite3_step(stmt) == SQLITE_ROW else {
-                    sqlite3_finalize(stmt)
-                    lastTCCOperationSucceeded = false
-                    return 0
-                }
-                residual += sqlite3_column_int(stmt, 0)
-                sqlite3_finalize(stmt)
-            }
-        }
-        lastTCCOperationSucceeded = residual == 0
-        log("verify tcc: \(residual == 0 ? "PASS (\(total) deleted)" : "FAIL (\(residual) remain)")")
-        return rows.count
+        let residual = tccCaptureRowsAndTables(patterns)
+        let verificationCaptured = lastTCCOperationSucceeded
+        let clean = verificationCaptured && residual.rows.isEmpty
+        let detail = verificationCaptured
+            ? "\(residual.rows.count) residual row(s)"
+            : "verification capture failed"
+        log("verify tcc reset: \(clean ? "PASS" : "FAIL") (\(detail))")
+        lastTCCOperationSucceeded = clean
+        return clean ? rows.count : 0
     }
 
     @discardableResult
@@ -4592,6 +4664,7 @@ final class ProfileEngine {
             return 0
         }
         lastTCCOperationSucceeded = true
+        let patterns = keywords.filter { !$0.isEmpty }
         let path = "\(archive)/tcc.json"
         guard let jd = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let rows = try? JSONSerialization.jsonObject(with: jd) as? [[String: Any]] else {
@@ -4599,108 +4672,108 @@ final class ProfileEngine {
             return 0
         }
         if rows.isEmpty {
-            let live = tccCaptureRows(keywords)
+            let live = tccCaptureRows(patterns)
             lastTCCOperationSucceeded = lastTCCOperationSucceeded && live.isEmpty
             return 0
         }
-        var st = stat()
-        guard stat(tccPath, &st) == 0, vfs_make_accessible(tccPath, true) == 0 else {
+        // Live schema is read from a tccd RemoteCall snapshot copy; the
+        // restore itself is one SQL script executed by tccd (the sandbox
+        // denies direct writes and grants on the live TCC database).
+        let liveColumns: [String: Set<String>]
+        switch tccSnapshotCopy() {
+        case .absent:
             lastTCCOperationSucceeded = false
+            log("tcc: restore refused — live TCC.db is absent")
             return 0
-        }
-        killDaemon("tccd")
-        killDaemon("locationd")
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(tccPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, db != nil else {
+        case .unavailable(let reason):
             lastTCCOperationSucceeded = false
+            log("tcc: restore refused — snapshot failed (\(reason))")
             return 0
+        case .copy(let dbPath):
+            let dir = (dbPath as NSString).deletingLastPathComponent
+            defer { tccRemoveSnapshotDir(dir) }
+            guard let db = tccOpenSnapshot(dbPath, label: "restore schema") else {
+                lastTCCOperationSucceeded = false
+                return 0
+            }
+            defer { sqlite3_close(db) }
+            var columns: [String: Set<String>] = [:]
+            for table in ["access", "clientversions"] where sqliteTableExists(db, name: table) {
+                guard let cols = sqliteColumns(db, table: table) else {
+                    lastTCCOperationSucceeded = false
+                    return 0
+                }
+                columns[table] = cols
+            }
+            liveColumns = columns
         }
-        sqlite3_busy_timeout(db, 8000)
-        defer {
-            if db != nil { sqlite3_close(db) }
-        }
-        guard sqliteQuickCheck(db, label: "tcc restore") else {
-            lastTCCOperationSucceeded = false
-            return 0
-        }
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
-            lastTCCOperationSucceeded = false
-            return 0
-        }
+        var statements = ["BEGIN IMMEDIATE"]
         var restored = 0
-        var failed = false
         var seen = Set<String>()
         for row in rows {
             guard let table = row["_table"] as? String,
                   ["access", "clientversions"].contains(table),
                   let rowid = archivedInt64(row["_rowid"]),
                   seen.insert("\(table):\(rowid)").inserted,
-                  let liveColumns = sqliteColumns(db, table: table) else {
-                failed = true
-                break
+                  let live = liveColumns[table] else {
+                lastTCCOperationSucceeded = false
+                return 0
             }
             let cols = row.keys.filter { $0 != "_table" && $0 != "_rowid" && $0 != "rowid" }.sorted()
-            guard !cols.isEmpty, Set(cols).isSubset(of: liveColumns) else {
-                failed = true
-                break
+            guard !cols.isEmpty, Set(cols).isSubset(of: live) else {
+                lastTCCOperationSucceeded = false
+                return 0
             }
-            let placeholders = Array(repeating: "?", count: cols.count + 1).joined(separator: ", ")
-            let colNames = (["rowid"] + cols).map { "\"\($0)\"" }.joined(separator: ", ")
-            let sql = "INSERT INTO \"\(table)\" (\(colNames)) VALUES (\(placeholders))"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
-                  let stmt,
-                  sqlite3_bind_int64(stmt, 1, rowid) == SQLITE_OK else {
-                if stmt != nil { sqlite3_finalize(stmt) }
-                failed = true
-                break
-            }
-            for (i, col) in cols.enumerated() {
-                let idx = Int32(i + 2)
-                // every column binds verbatim from the capture — including
-                // sync: rows that were synced restore synced (iCloud
-                // propagates), rows that were local stay local
-                if !bindArchivedSQLiteValue(row[col], to: stmt, index: idx, transient: transient) {
-                    failed = true
-                    break
+            // Do not pin the archived rowid: TCC tables are plain rowid
+            // tables, so a rowid freed by capture can be reused by another
+            // app's grant before restore (which used to fail the whole
+            // restore with a UNIQUE constraint error). Insert under a fresh
+            // rowid; verification ignores rowid via canonicalTCCRow.
+            let quotedCols = cols
+                .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }
+                .joined(separator: ", ")
+            var values: [String] = []
+            for col in cols {
+                guard let literal = tccSQLLiteral(row[col]) else {
+                    lastTCCOperationSucceeded = false
+                    return 0
                 }
+                values.append(literal)
             }
-            if !failed, sqlite3_step(stmt) == SQLITE_DONE {
-                restored += 1
-            } else {
-                failed = true
-            }
-            sqlite3_finalize(stmt)
-            if failed { break }
+            statements.append("INSERT INTO \"\(table)\" (\(quotedCols)) VALUES (\(values.joined(separator: ", ")))")
+            restored += 1
         }
-        if failed || restored != rows.count {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+        statements.append("COMMIT")
+        lastTCCOperationSucceeded = true
+        let rc = rc_tcc_exec_sql(statements.joined(separator: "; ") + ";")
+        guard rc == 0 else {
             lastTCCOperationSucceeded = false
+            log("tcc: restore via tccd RemoteCall failed rc=\(rc)")
             return 0
         }
-        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK,
-              sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", nil, nil, nil) == SQLITE_OK else {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            lastTCCOperationSucceeded = false
-            return 0
-        }
-        sqlite3_close(db)
-        db = nil
+        // Direct SIGKILL can be denied for uid-501; the protected-daemon
+        // batch owns exit proof. The post-write snapshot is authoritative.
         killDaemon("tccd")
         usleep(100_000)
-        let actual = tccCaptureRows(keywords)
+        let actual = tccCaptureRows(patterns)
         func canonical(_ values: [[String: Any]]) -> [Data]? {
             var encoded: [Data] = []
             for value in values {
-                guard let data = canonicalKeychainRow(value) else { return nil }
+                guard let data = canonicalTCCRow(value) else { return nil }
                 encoded.append(data)
             }
             return encoded.sorted { $0.lexicographicallyPrecedes($1) }
         }
-        let exact = lastTCCOperationSucceeded && canonical(rows) == canonical(actual)
+        let verificationCaptured = lastTCCOperationSucceeded
+        var exact = false
+        if verificationCaptured,
+           let expected = canonical(rows),
+           let live = canonical(actual) {
+            exact = expected == live
+        }
         lastTCCOperationSucceeded = exact
-        log("tcc: restored \(restored)/\(rows.count) row(s), exact verification \(exact ? "PASS" : "FAIL")")
+        let status = exact ? "PASS" : (verificationCaptured ? "FAIL" : "UNVERIFIED (capture failed)")
+        log("tcc: restored \(restored)/\(rows.count) row(s), exact verification \(status)")
         return exact ? restored : 0
     }
 
@@ -5775,15 +5848,9 @@ final class ProfileEngine {
                 required: true
             ))
         }
-        var tccStatus = stat()
-        if stat(tccPath, &tccStatus) == 0, vfs_make_accessible(tccPath, false) == 0 {
-            inputs.append(ProfileArchiveDatabaseInput(
-                identifier: "tcc",
-                url: URL(fileURLWithPath: tccPath),
-                role: .system,
-                required: false
-            ))
-        }
+        // The archive never carries a TCC database input: tcc.json is
+        // captured and restored through the tccd RemoteCall (the sandbox
+        // denies direct stat/open on the live TCC database).
         return inputs
     }
 
@@ -6197,12 +6264,16 @@ final class ProfileEngine {
         func canonical(_ rows: [[String: Any]]) -> [Data]? {
             var encoded: [Data] = []
             for row in rows {
-                guard let data = canonicalKeychainRow(row) else { return nil }
+                guard let data = canonicalTCCRow(row) else { return nil }
                 encoded.append(data)
             }
             return encoded.sorted { $0.lexicographicallyPrecedes($1) }
         }
-        let exact = canonical(expected) == canonical(actual)
+        var exact = false
+        if let expectedCanonical = canonical(expected),
+           let actualCanonical = canonical(actual) {
+            exact = expectedCanonical == actualCanonical
+        }
         log("final post-identity TCC verification: \(exact ? "PASS" : "FAIL") (\(actual.count)/\(expected.count) exact rows)")
         return exact
     }
