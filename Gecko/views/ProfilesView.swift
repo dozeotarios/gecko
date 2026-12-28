@@ -200,6 +200,11 @@ struct ProfilesView: View {
     private let engine = ProfileEngine.shared
     private let failedStatusMessage = "FAILED - ERRORS IN LOG"
 
+    private func failureStatus(errors: [String]) -> String {
+        guard let first = errors.first, !first.isEmpty else { return failedStatusMessage }
+        return "FAILED: \(first)"
+    }
+
     init(target: ProfileTargetDef, onNuke: ((Bool) -> Void)? = nil) {
         self.target = target
         self.onNuke = onNuke
@@ -636,7 +641,7 @@ struct ProfilesView: View {
                     Use Respring Now before opening \(target.label).
                     """
                 } else {
-                    statusMsg = failedStatusMessage
+                    statusMsg = failureStatus(errors: outcome.errors)
                 }
                 let state = outcome.verified
                     ? "saved and reset"
@@ -708,7 +713,7 @@ struct ProfilesView: View {
                     The app was not reset; it is now safe to nuke it.
                     """
                 } else {
-                    statusMsg = failedStatusMessage
+                    statusMsg = failureStatus(errors: outcome.errors)
                 }
                 globallogger.log("[profile] checkpoint '\(profile.label)' for \(target.label): kc=\(outcome.keychainCaptured) items=\(outcome.containerItems) verified=\(outcome.verified)")
             }
@@ -802,7 +807,7 @@ struct ProfilesView: View {
                     Use Respring Now before opening \(target.label).
                     """
                 } else {
-                    statusMsg = failedStatusMessage
+                    statusMsg = failureStatus(errors: outcome.errors)
                 }
                 globallogger.log("[profile] switched to '\(profile.label)' for \(target.label): kc=\(outcome.keychainRestored) items=\(outcome.containerItems) verified=\(outcome.verified)")
             }
@@ -843,7 +848,7 @@ struct ProfilesView: View {
                 )
                 DispatchQueue.main.async {
                     busy = false
-                    statusMsg = failedStatusMessage
+                    statusMsg = failureStatus(errors: [error.localizedDescription])
                 }
             }
         }

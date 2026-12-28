@@ -6559,6 +6559,7 @@ final class ProfileEngine {
         if requireAuthenticatedSession && rows.isEmpty {
             out.errors.append("no keychain credentials were captured; open the app online and confirm the account is logged in before saving")
             log("kc: capture rejected - zero credential rows; live state must not be reset")
+            return (out, matched)
         }
         if rows.contains(where: {
             $0["_table"] as? String == nil || archivedInt64($0["_rowid"]) == nil
